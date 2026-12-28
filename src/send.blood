@@ -1,0 +1,92 @@
+namespace notify
+
+@derive(Copy, Eq, Show)
+pub enum DeliveryError { EmptyBody, Blocked, Transport, Http { status: u16 } }
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Accepted,
+    Failed { accepted_parts: u64, cause: DeliveryError },
+}
+
+@derive(std.Json)
+priv struct DiscordBody { content: str }
+
+@derive(std.Json)
+priv struct GotifyBody { message: str }
+
+@derive(std.Json)
+priv struct GotifyPriorityBody { message: str, priority: u64 }
+
+priv fn make_request(dest: Destination, part: str) -> http.ClientRequest {
+    let req = dest.request.clone()
+    match dest.service {
+        .Discord => req.with_json(DiscordBody { content: part.clone() }),
+        .Gotify => match dest.priority {
+            .Some(priority) => req.with_json(GotifyPriorityBody { message: part.clone(), priority }),
+            .None => req.with_json(GotifyBody { message: part.clone() }),
+        },
+        .Ntfy | .Generic => req.with_text_body(part),
+    }
+}
+
+// Advance only by whole scalars. A four-byte UTF-8 scalar uses two UTF-16 units.
+priv fn part_end(service: Service, body: str, start: u64) -> u64 {
+    if service is .Generic | .Gotify { return body.len() }
+    let remaining: u64 = if service is .Discord { 2000 } else { 4096 }
+    let end = start
+    while end < body.len() {
+        let width = std.text.decode_char(body, end).len
+        let cost: u64 = if service is .Ntfy { width } else if width == 4 { 2 } else { 1 }
+        if cost > remaining { break }
+        remaining -= cost
+        end += width
+    }
+    end
+}
+
+priv fn post(req: http.ClientRequest) needs { http.Client, std.sys.Clock } fails { DeliveryError } {
+    let retries: u64 = 0
+    while true {
+        let response = try { http.Client.execute(req)? } catch {
+            http.ClientError.Request { kind: .Insecure, .. } |
+            http.ClientError.Request { kind: .PrivateAddress { .. }, .. } => fail .Blocked,
+            _ => fail .Transport,
+        }
+        if response.is_ok() { return }
+        let status = response.status
+        if status != 429 || retries == 2 { fail .Http { status } }
+        let delays = response.headers.get_all("Retry-After")
+        if delays.len() != 1 { fail .Http { status } }
+        let .Some(seconds) = http.parse_retry_after_secs(delays[0]) else { fail .Http { status } }
+        if seconds > 60 { fail .Http { status } }
+        std.sys.Clock.sleep(std.time.seconds(seconds.to_i64()))
+        retries += 1
+    }
+}
+
+priv fn deliver(dest: Destination, body: str) -> Outcome needs { http.Client, std.sys.Clock } {
+    if body == "" { return .Failed { accepted_parts: 0, cause: .EmptyBody } }
+    let accepted_parts: u64 = 0
+    let start: u64 = 0
+    while start < body.len() {
+        let end = part_end(dest.service, body, start)
+        let part: str = body[start..end].clone()
+        let req = make_request(dest, part)
+        try { post(req)? } catch {
+            cause => return .Failed { accepted_parts, cause },
+        }
+        accepted_parts += 1
+        start = end
+    }
+    .Accepted
+}
+
+/// Attempt each destination in order, including duplicates and entries after a failure.
+pub fn send(sender: Sender, body: str) -> Vec<Outcome> needs { http.Client, std.sys.Clock } {
+    let results: Vec<Outcome> = []
+    for dest in sender.destinations {
+        results.push(deliver(dest, body))
+    }
+    results
+}

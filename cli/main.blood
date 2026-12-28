@@ -1,0 +1,60 @@
+namespace notify_cli
+
+// Each permission list refers to zero-based lines of the already validated input.
+priv fn permissions(name: str, count: u64) -> Option<Vec<bool>> needs { std.sys.Env } {
+    let flags: Vec<bool> = []
+    for i in 0..count { flags.push(false) }
+    if std.sys.Env.var(name) is .Some(value) {
+        for item in std.text.split(value, ",") {
+            let index = std.text.parse_u64(item) ?? count
+            if index >= count || item != "$index" || flags[index] { return .None }
+            flags[index] = true
+        }
+    }
+    .Some(flags)
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(body) = std.sys.Env.arg(0) else { return 2 }
+    if std.sys.Env.arg(1) is .Some(_) { return 2 }
+    let .Some(input) = std.sys.Env.var("NOTIFY_URLS") else { return 2 }
+    let urls = std.text.lines(input)
+    // Validate the entire list before constructing any live client.
+    try {
+        let _ = notify.configure(urls.view_of())?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("notify: $err")
+            return 2
+        },
+    }
+    let .Some(plain) = permissions("NOTIFY_ALLOW_HTTP", urls.len()) else { return 2 }
+    let .Some(lan) = permissions("NOTIFY_ALLOW_PRIVATE_IPS", urls.len()) else { return 2 }
+    let code: u8 = 0
+    for i in 0..urls.len() {
+        let sender = try { notify.configure([urls[i].clone()])? } catch {
+            err => {
+                std.sys.Stdio.eprintln("notify: destination $i could not be configured ($err)")
+                return 2
+            },
+        }
+        let config = http.ClientFetchConfig { allow_http: plain[i], allow_private_ips: lan[i] }
+        provide { http.ClientFetch(config) } {
+            let results = notify.send(sender, body)
+            if results[0] is .Failed { accepted_parts, cause } {
+                std.sys.Stdio.eprintln("notify: destination $i failed after $accepted_parts accepted parts ($cause)")
+                code = 1
+            }
+        }
+    }
+    code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup } {
+        let code = run()
+        if code == 2 { std.sys.Stdio.eprintln("Usage: notify \"message\" with NOTIFY_URLS and valid permissions") }
+        code
+    }
+}

@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check, test and build with Blood 0.0.25
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TMPDIR="$HOME/.cache/verify/blood-notify-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/tmp"
+          mkdir -p "$TMPDIR"
+          work=$(mktemp -d -p "${TMPDIR:-$HOME/.cache/tmp}")
+          trap 'rm -r -- "$work"' EXIT
+          export TMPDIR="$work" HOME="$work/home" BLOOD_TOOLCHAIN_AUTO=0
+          mkdir -p "$HOME" "$work/blood"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz \
+            -o "$work/blood.tar.gz"
+          echo "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  $work/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$work/blood.tar.gz" -C "$work/blood"
+          export PATH="$work/blood:$PATH"
+          blood --version
+          clang --version
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood check --frozen
+          blood test --frozen
+          blood build notify_cli.main --dev --frozen -o "$work/notify"
+          python3 tests/cli.py "$work/notify"
+          python3 tests/examples.py

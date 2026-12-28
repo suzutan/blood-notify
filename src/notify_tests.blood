@@ -1,0 +1,121 @@
+namespace notify
+
+test "configuration rejects the first invalid entry before any request" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        assert (try configure([])) is .Err(.EmptyList)
+        assert (try configure(["ntfy://example.invalid/ok", "bad", "bad"])) is .Err(.BadUrl { index: 1 })
+        assert (try configure(["other://example.invalid/x"])) is .Err(.UnsupportedService { index: 0 })
+        for raw in [
+            "discord://example@abc", "discord://123", "discord://example@123/raw",
+            "ntfy:///topic", "ntfy://example.invalid/base/topic", "ntfy://example.invalid/bad%20topic",
+            "gotify://example.invalid/base/", "gotify://example.invalid/../sample",
+            "generic://example.invalid", "generic://example.invalid:0/path", "generic://@example.invalid/x",
+            "generic://example.invalid/%2e%2e/path", "generic://example.invalid/path#fragment",
+        ] {
+            assert (try configure([raw.clone()])) is .Err(.BadUrl { index: 0 })
+        }
+        for raw in [
+            "discord://example@123?transport=http", "discord://example@123?priority=2",
+            "ntfy://example.invalid/topic?priority=0", "ntfy://example.invalid/topic?priority=1&priority=2",
+            "gotify://example.invalid/sample?priority=6", "generic://example.invalid/path?priority=1",
+            "generic://example.invalid/path?transport=http&transport=http", "generic://example.invalid/path?extra=1",
+        ] {
+            assert (try configure([raw.clone()])) is .Err(.BadOption { index: 0 })
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "four POST formats keep credentials and options scoped to their destination" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 204 }))
+        let sender = configure([
+            "discord://example@123",
+            "ntfy://example.invalid:8443/builds?priority=5",
+            "gotify://example.invalid/base/sample?priority=1",
+            "generic://example.invalid/hook",
+            "gotify://example.invalid/sample",
+            "ntfy://example.invalid/builds",
+        ])?
+        let results = send(sender, "a\"b")
+        assert results.len() == 6
+        for outcome in results { assert outcome is .Accepted }
+        let seen = http.ClientStubCtrl.requests()
+        assert seen.len() == 6
+        for item in seen { assert item.method is .Post }
+        assert seen[0].headers.get("User-Agent") == .Some("DiscordBot (https://github.com/suzutan/blood-notify, 0.1.0)")
+        for i in 1..seen.len() {
+            assert !seen[i].headers.contains("User-Agent")
+        }
+        assert seen[0].url.ends_with("/123/example")
+        assert seen[0].body == http.ClientBody.Json { data: "{\"content\":\"a\\\"b\"}" }
+        assert seen[1].url == "https://example.invalid:8443/builds"
+        assert seen[1].body == http.ClientBody.Text { data: "a\"b" }
+        assert seen[1].headers.get("Priority") == .Some("5")
+        assert seen[2].url == "https://example.invalid/base/message"
+        assert seen[2].headers.get("X-Gotify-Key") == .Some("sample")
+        assert seen[2].body == http.ClientBody.Json { data: "{\"message\":\"a\\\"b\",\"priority\":1}" }
+        assert seen[3].url == "https://example.invalid/hook"
+        assert seen[3].body == http.ClientBody.Text { data: "a\"b" }
+        assert !seen[3].headers.contains("X-Gotify-Key")
+        assert seen[4].body == http.ClientBody.Json { data: "{\"message\":\"a\\\"b\"}" }
+        assert !seen[5].headers.contains("Priority")
+    }
+}
+
+test "empty body avoids I/O and duplicate positions survive a failure" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post("/ok", 202, "")
+        http.ClientStubCtrl.on_post("/bad", 503, "ignored")
+        let sender = configure(["ntfy://example.invalid/ok", "ntfy://example.invalid/bad",
+                                "ntfy://example.invalid/ok", "ntfy://example.invalid/missing"])?
+        let empty = send(sender, "")
+        assert empty.len() == 4
+        for item in empty { assert item is .Failed { accepted_parts: 0, cause: .EmptyBody } }
+        assert http.ClientStubCtrl.request_count() == 0
+        let results = send(sender, "test")
+        assert results.len() == 4
+        assert results[0] is .Accepted && results[2] is .Accepted
+        assert results[1] is .Failed { accepted_parts: 0, cause: .Http { status: 503 } }
+        assert results[3] is .Failed { accepted_parts: 0, cause: .Transport }
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "splits preserve scalar boundaries in UTF-16 and UTF-8" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
+        let discord = configure(["discord://example@123"])?
+        let prefix = std.text.repeat("a", 1999)
+        assert send(discord, "$prefix😀")[0] is .Accepted
+        let seen = http.ClientStubCtrl.requests()
+        assert seen.len() == 2
+        assert seen[0].body == http.ClientBody.Json { data: "{\"content\":\"$prefix\"}" }
+        assert seen[1].body == http.ClientBody.Json { data: "{\"content\":\"😀\"}" }
+        http.ClientStubCtrl.clear_requests()
+        let ntfy = configure(["ntfy://example.invalid/test"])?
+        let start = std.text.repeat("界", 1365)
+        assert send(ntfy, "$start😀")[0] is .Accepted
+        let parts = http.ClientStubCtrl.requests()
+        assert parts.len() == 2
+        assert parts[0].body == http.ClientBody.Text { data: start.clone() }
+        assert parts[1].body == http.ClientBody.Text { data: "😀" }
+    }
+}
+
+test "retry only valid bounded 429 delays with two retries per part" {
+    let sender = configure(["ntfy://example.invalid/test"])?
+    for delay in ["0", "60", "61", "-1", "0.5", "invalid", ""] {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+            let headers = http.ClientHeaders.new()
+            if delay != "" { headers.set("Retry-After", delay)? }
+            http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 429, headers }))
+            let results = send(sender, "test")
+            assert results[0] is .Failed { accepted_parts: 0, cause: .Http { status: 429 } }
+            let count: u64 = if delay == "0" || delay == "60" { 3 } else { 1 }
+            let waited: u64 = if delay == "60" { 120_000_000_000 } else { 0 }
+            assert http.ClientStubCtrl.request_count() == count
+            assert std.sys.Clock.Test.reading() == waited
+        }
+    }
+}
