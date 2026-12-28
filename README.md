@@ -1,8 +1,8 @@
 # blood-notify
 
 Send a text message to Discord webhooks, ntfy, Gotify or generic webhooks
-with the `notify` Blood package or CLI. **v0.1 is unreleased.** The examples
-use stubs. Delivery to live services has not been verified.
+with the `notify` Blood package or CLI. The examples use stubs.
+Delivery to live services has not been verified.
 
 > Blood's TLS and cryptography are unaudited. Do not use them in production.
 
@@ -60,8 +60,7 @@ Package {
 }
 ```
 
-Use a local workspace dependency before release. Once the v0.1.0 tag exists,
-run this command in the app directory.
+Run this command in the app directory to install `notify` v0.1.0.
 
 ```sh
 blood pkg add github:suzutan/blood-notify@v0.1.0 --name notify --caps Clock,Fs,Net,Process,Random,Scheduler
